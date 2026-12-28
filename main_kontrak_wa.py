@@ -3,6 +3,7 @@ import re
 import json
 import threading
 import requests
+import anthropic
 import psycopg2
 import psycopg2.extras
 from flask import Flask, request, jsonify
@@ -11,10 +12,11 @@ from dotenv import load_dotenv
 # ─── 1. LOAD CONFIGURATION ────────────────────────────────────────────────────
 load_dotenv()
 DATABASE_URL    = os.getenv("DATABASE_URL", "postgresql://user:password@host:5432/dbname")
-DINOIKI_API_KEY = os.getenv("DINOIKI_API_KEY", "")
 FONNTE_TOKEN    = os.getenv("FONNTE_TOKEN", "")
-DINOIKI_URL     = "https://ai.dinoiki.com/v1/chat/completions"
-AI_MODEL        = "gpt-4o"
+AI_MODEL        = os.getenv("ANTHROPIC_MODEL", "claude-opus-5-6")
+
+# API key dibaca otomatis dari environment variable ANTHROPIC_API_KEY
+claude_client   = anthropic.Anthropic(timeout=120.0)
 
 # ─── 2. STOPWORDS ─────────────────────────────────────────────────────────────
 STOPWORDS = {
@@ -154,20 +156,28 @@ BASE_SYSTEM_PROMPT = (
 )
 
 # ─── 5. HELPER: CALL AI ────────────────────────────────────────────────────────
-def call_ai(messages: list, max_tokens: int = 1500) -> str:
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {DINOIKI_API_KEY}"
-    }
-    payload = {
-        "model": AI_MODEL,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": 0.3,
-    }
-    resp = requests.post(DINOIKI_URL, headers=headers, json=payload, timeout=60)
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"].strip()
+def call_ai(messages: list, effort: str = "medium", max_tokens: int = 16000) -> str:
+    """
+    Panggil Claude. Pesan role 'system' dipindah ke parameter `system`.
+    max_tokens mencakup token thinking, jadi jangan diset terlalu kecil.
+    """
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    # Claude menolak pesan kosong, jadi entri history yang kosong dibuang
+    chat   = [m for m in messages if m["role"] != "system" and m["content"]]
+
+    resp = claude_client.beta.messages.create(
+        model=AI_MODEL,
+        max_tokens=max_tokens,
+        system=system,
+        messages=chat,
+        output_config={"effort": effort},
+        # Jika model utama menolak request, API otomatis mencoba model cadangan
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+    )
+    if resp.stop_reason != "end_turn":
+        raise RuntimeError(f"Respons Claude tidak lengkap (stop_reason={resp.stop_reason})")
+    return "".join(b.text for b in resp.content if b.type == "text").strip()
 
 # ─── 6. SMART ENTITY SEARCH ───────────────────────────────────────────────────
 def smart_entity_search(user_message: str) -> str:
@@ -366,7 +376,7 @@ def format_data_for_wa(data: list, columns: list, original_question: str, narrat
                         "Maksimal 5 kalimat atau poin."
                     )
                 }
-            ], max_tokens=600)
+            ], effort="low")
             return narrative
         except Exception as e:
             print(f"[NARRATIVE ERROR] {e}")
@@ -672,7 +682,7 @@ def parse_chunk_with_ai(header_text: str, chunk_text: str) -> list:
         response = call_ai([
             {"role": "system", "content": LAPORAN_SYSTEM_PROMPT},
             {"role": "user",   "content": f"Parse laporan berikut:\n\n{combined}"}
-        ], max_tokens=3000)
+        ])
 
         json_match = re.search(r'\[[\s\S]*\]', response)
         if not json_match:
@@ -884,7 +894,7 @@ def run_wa(question: str, sender: str) -> str:
     messages.append({"role": "user", "content": question})
 
     try:
-        raw = call_ai(messages, max_tokens=1500)
+        raw = call_ai(messages)
 
         # Coba parse JSON dari respons AI
         json_match = re.search(r'\{[\s\S]*\}', raw)
